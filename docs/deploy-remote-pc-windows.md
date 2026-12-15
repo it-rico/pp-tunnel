@@ -176,3 +176,5 @@ curl.exe http://127.0.0.1:11801/
 | 访问挂住直到超时 + `peer_unreachable` | 本机 agent 没在轮询（掉线/关机/被杀），或本机 `[[allow]]` 没写对 |
 | 日志 `relay error code=denied` | `[[allow]].port` 必须与发起方 `peer_target` **字符串完全一致**（含 `127.0.0.1:` 前缀）；或把目标端口挪到 8000–8999 免配置 |
 | 首次访问慢 | `always` 模式无轮询等待；若对端是 `ondemand`（本机就是），首包最多等一个 `poll_interval_s`（本机现为 5s） |
+| `WARN poll cycle failed: tunnel read: peer closed connection without sending TLS close_notify` | 无害：ondemand 端一轮轮询结束后 relay 直接关了连接。agent 会自动进入下一轮，忽略即可 |
+| 偶发一次 `WARN tunnel failed: unknown frame type NN` + 当次请求拿到 0 字节 | 极低概率的帧错位（实测 20 多次里 1 次）。agent 会在 1 秒内自动重连，重试该请求即可；反复出现再反馈 |
