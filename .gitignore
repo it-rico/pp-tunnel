@@ -1,0 +1,13 @@
+# 构建产物（954 MB，绝不入库）
+/target
+
+# 真实部署配置：里面是明文 token（token = 完整设备身份），不入库
+test/*-rs.toml
+*.local.toml
+
+# 杂项
+*.pdb
+*.exe
+.DS_Store
+.idea/
+.vscode/

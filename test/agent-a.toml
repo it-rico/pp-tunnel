@@ -1,0 +1,12 @@
+server = "127.0.0.1:24433"
+device = "laptop-a"
+token = "tok-a-123"
+mode = "always"
+heartbeat_s = 30
+tls = false
+
+[[mapping]]
+id = "echo"
+peer = "pc-b"
+listen = "127.0.0.1:25001"
+peer_target = "127.0.0.1:25099"

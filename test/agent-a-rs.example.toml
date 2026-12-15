@@ -1,0 +1,21 @@
+# 示例：always 模式的一台机器（A 端）连公网 relay。
+# 复制成 test/agent-a-rs.toml（已被 .gitignore 忽略）再填真实 token。
+server = "203.0.113.10:10443"
+device = "sim-a"
+token = "<TOKEN_SIM_A>"
+mode = "always"
+heartbeat_s = 30
+tls = true
+
+# 锁定 relay 证书：只接受这一份证书，其他任何 TLS 端点（中间人冒充 relay）都会被拒，
+# token 不会被钓走。证书从 relay 主机取：relay 启动日志会打印 cert_sha256=<hex>，
+# 直接把 relay 上的 relayd.crt 拷下来即可（见 test/relayd-rs.crt 这份示例）。
+# 路径可以是绝对路径，或相对于 agent 进程的工作目录。
+tls_ca_cert = 'test/relayd-rs.crt'
+
+# 本地 25001 收到的客户端流量 -> relay -> peer 的 127.0.0.1:25099
+[[mapping]]
+id = "echo"
+peer = "pc-b"
+listen = "127.0.0.1:25001"
+peer_target = "127.0.0.1:25099"
