@@ -127,6 +127,8 @@ struct Session {
     leg_b: Option<Leg>,
     buf_a2b: VecDeque<Frame>,
     buf_b2a: VecDeque<Frame>,
+    bytes_a2b: usize,
+    bytes_b2a: usize,
     delivered: bool, // OpenIn/Wake already pushed to target
     created: Instant,
 }
@@ -143,7 +145,8 @@ struct State {
 
 type Sh = Arc<Mutex<State>>;
 
-const BUF_CAP: usize = 256; // buffered frames per direction while awaiting peer
+const BUF_CAP: usize = 4096; // buffered frames per direction while awaiting peer
+const BUF_BYTES_CAP: usize = 32 * 1024 * 1024; // ... and the byte ceiling behind it
 const STALE_FACTOR: u64 = 3;
 /// Extract the port from a `host:port` peer_target and test it against the
 /// auto-allow range. Bracketed IPv6 (`[::1]:8080`) parses correctly too.
@@ -244,7 +247,6 @@ async fn drain(sh: &Sh, sid: u64, a2b: bool, tx: mpsc::Sender<Frame>) {
             let mut st = sh.lock().await;
             match st.sessions.get_mut(&sid) {
                 Some(s) if s.leg_b.is_some() => {
-                    let buf = if a2b { &mut s.buf_a2b } else { &mut s.buf_b2a };
                     // Rewrite stream to the peer's stream id before sending.
                     // a2b: frames buffered from A carry A's stream; B expects B's stream.
                     let peer_stream = if a2b {
@@ -252,7 +254,9 @@ async fn drain(sh: &Sh, sid: u64, a2b: bool, tx: mpsc::Sender<Frame>) {
                     } else {
                         s.leg_a.stream
                     };
+                    let (buf, bytes) = if a2b { (&mut s.buf_a2b, &mut s.bytes_a2b) } else { (&mut s.buf_b2a, &mut s.bytes_b2a) };
                     while let Some(mut f) = buf.pop_front() {
+                        *bytes -= f.payload.len();
                         f.stream = peer_stream;
                         batch.push(f);
                         if batch.len() >= 64 {
@@ -302,7 +306,7 @@ where
         Ok(ControlMsg::Hello { device, token, .. }) => (device, token),
         _ => return,
     };
-    let (mode, conn_id) = {
+    let (mode, conn_id, poll_interval) = {
         let mut st = sh.lock().await;
         let conn_id = st.next_conn;
         st.next_conn += 1;
@@ -319,14 +323,24 @@ where
             d.online = Some(Online { conn_id, tx: tx.clone() });
             d.mode
         };
-        (mode, conn_id)
+        (mode, conn_id, st.devices.get(&device).map(|d| d.poll_interval_s).unwrap_or(60))
     };
     let _ = tx.send(Frame::ctrl(&ControlMsg::Ok)).await;
     tracing::info!(device = %device, mode = ?mode, conn = conn_id, "agent online");
 
     let hb = Duration::from_secs(cfg.heartbeat_s * 3 + 10);
+    // An ondemand agent keeps serving the woken tunnel on this very connection,
+    // so the read timeout must tolerate its heartbeat period: 30s of slack
+    // against a 30s heartbeat was a coin flip on every ping tick, and a dropped
+    // connection kills every stream on it (truncated request bodies downstream).
+    let idle_ondemand = Duration::from_secs(
+        poll_interval
+            .saturating_mul(3)
+            .saturating_add(10)
+            .max(cfg.heartbeat_s.saturating_mul(2).saturating_add(10)),
+    );
     loop {
-        let idle_to = if mode == Mode::Always { hb } else { Duration::from_secs(30) };
+        let idle_to = if mode == Mode::Always { hb } else { idle_ondemand };
         let f = match tokio::time::timeout(idle_to, read_frame(&mut r)).await {
             Ok(Ok(f)) => f,
             Ok(Err(_)) | Err(_) => break,
@@ -417,6 +431,9 @@ where
                             None => {} // stays buffered while awaiting peer
                         }
                     } else {
+                        // No session for this stream yet: the leg's Open has not
+                        // arrived (or the session is gone) and the data is lost.
+                        tracing::warn!(%device, stream = f.stream, "data before open / for dead leg, dropping leg");
                         jobs.push(Job::Send(tx.clone(), Frame::close(f.stream)));
                     }
                 }
@@ -516,6 +533,7 @@ fn open_initiator(
         }
     };
     if let Some(code) = deny {
+        tracing::warn!(%dev, %target, mapping = %info.mapping, %code, "open denied");
         jobs.push(Job::Send(tx.clone(), Frame::close(stream)));
         jobs.push(Job::Send(
             tx.clone(),
@@ -536,6 +554,8 @@ fn open_initiator(
             leg_b: None,
             buf_a2b: VecDeque::new(),
             buf_b2a: VecDeque::new(),
+            bytes_a2b: 0,
+            bytes_b2a: 0,
             delivered: false,
             created: Instant::now(),
         },
@@ -589,14 +609,18 @@ fn route_data(st: &mut State, dev: &str, f: &Frame) -> Option<(u64, bool, Option
     let a2b = s.leg_a.dev == dev && s.leg_a.stream == f.stream;
     let b2a = s.leg_b.as_ref().map(|l| l.dev == dev && l.stream == f.stream).unwrap_or(false);
     if a2b {
-        if s.buf_a2b.len() >= BUF_CAP {
+        if s.buf_a2b.len() >= BUF_CAP || s.bytes_a2b + f.payload.len() > BUF_BYTES_CAP {
+            tracing::warn!(sid, dev, dir = "a2b", frames = s.buf_a2b.len(), bytes = s.bytes_a2b, "relay buffer overflow, dropping leg");
             return None; // overflow -> caller closes the leg
         }
+        s.bytes_a2b += f.payload.len();
         s.buf_a2b.push_back(f.clone());
     } else if b2a {
-        if s.buf_b2a.len() >= BUF_CAP {
+        if s.buf_b2a.len() >= BUF_CAP || s.bytes_b2a + f.payload.len() > BUF_BYTES_CAP {
+            tracing::warn!(sid, dev, dir = "b2a", frames = s.buf_b2a.len(), bytes = s.bytes_b2a, "relay buffer overflow, dropping leg");
             return None;
         }
+        s.bytes_b2a += f.payload.len();
         s.buf_b2a.push_back(f.clone());
     } else {
         return None;

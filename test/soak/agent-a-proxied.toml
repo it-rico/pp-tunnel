@@ -1,0 +1,14 @@
+# Same as agent-a.toml but reached through test/soak/proxy.js (24434 -> 24433),
+# so the relay<->agent byte stream is deliberately fragmented.
+server = "127.0.0.1:24434"
+device = "laptop-a"
+token = "tok-a-123"
+mode = "always"
+heartbeat_s = 2
+tls = false
+
+[[mapping]]
+id = "echo"
+peer = "pc-b"
+listen = "127.0.0.1:25001"
+peer_target = "127.0.0.1:25099"

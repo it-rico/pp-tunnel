@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::{
@@ -34,6 +35,10 @@ struct Config {
     mode: Mode,
     #[serde(default = "d_pi")]
     poll_interval_s: u64,
+    /// ondemand only: how long the tunnel stays up after the last frame before
+    /// dropping back to polling. Keep it well above any real request duration,
+    /// otherwise the agent leaves the tunnel mid-request and the peer sees a
+    /// truncated stream.
     #[serde(default = "d_idle")]
     idle_exit_s: u64,
     #[serde(default = "d_hb")]
@@ -56,7 +61,7 @@ fn d_pi() -> u64 {
     60
 }
 fn d_idle() -> u64 {
-    30
+    300
 }
 fn d_hb() -> u64 {
     30
@@ -174,6 +179,58 @@ async fn connect_tls(cfg: &Config) -> Result<tokio_rustls::client::TlsStream<Tcp
 
 type Router = Arc<std::sync::Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 
+/// Frames coming off one connection's read half.
+type FramRx = mpsc::Receiver<Result<Frame>>;
+
+/// Aborts the reader task when dropped, so an idle-but-open TLS connection is
+/// released as soon as the tunnel that owned it returns.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Pump frames off the read half in a dedicated task and hand them to consumers
+/// through a channel.
+///
+/// `read_frame` must NEVER be cancelled: it is built on `read_exact`, and
+/// dropping that future after it has swallowed part of a 9-byte header loses
+/// those bytes for good. The next read then starts in the middle of a payload,
+/// which shows up as `unknown frame type NN` and kills the whole tunnel —
+/// every stream on it dies, and an HTTP server reports exactly
+/// "the request body ended before Content-Length bytes arrived".
+///
+/// So timers live on the consumer side, waiting on `recv` (which IS cancel
+/// safe), never on the read itself.
+fn spawn_reader<IO>(io: IO) -> (FramRx, AbortOnDrop)
+where
+    IO: AsyncRead + Unpin + Send + 'static,
+{
+    let mut r = io;
+    let (tx, rx) = mpsc::channel::<Result<Frame>>(64);
+    let h = tokio::spawn(async move {
+        loop {
+            let f = read_frame(&mut r).await;
+            let failed = f.is_err();
+            if tx.send(f).await.is_err() || failed {
+                break; // consumer gone, or the link is broken
+            }
+        }
+    });
+    (rx, AbortOnDrop(Some(h)))
+}
+
+/// Next frame, or an error once the link died / the reader stopped.
+async fn next_frame(rx: &mut FramRx) -> Result<Frame> {
+    match rx.recv().await {
+        Some(r) => r,
+        None => Err(anyhow!("tunnel reader stopped")),
+    }
+}
+
 /// Write frames received for one session leg into the local socket.
 async fn sock_writer_task(mut sock: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Vec<u8>>) {
     while let Some(b) = rx.recv().await {
@@ -200,53 +257,66 @@ impl Tunnel {
         self.next_sid.fetch_add(2, Ordering::Relaxed) // odd ids: 1,3,5...
     }
 
-    fn register(&self, sid: u32, sock: TcpStream) {
+    /// Put one local socket on the tunnel as `sid` (relay -> local direction)
+    /// and hand back its read half.
+    ///
+    /// Registration happens BEFORE the leg's `Open` frame is queued, so data the
+    /// relay sends back right after pairing the session always finds a live
+    /// router entry.
+    fn attach(&self, sid: u32, sock: TcpStream) -> OwnedReadHalf {
         let (rh, wh) = sock.into_split();
         let (stx, srx) = mpsc::channel::<Vec<u8>>(64);
         tokio::spawn(sock_writer_task(wh, srx));
-        let tx = self.tx.clone();
         self.active.fetch_add(1, Ordering::Relaxed);
         self.router.lock().unwrap().insert(sid, stx);
-        // local socket -> relay frames
+        rh
+    }
+
+    /// Pump a local socket onto the tunnel: `Open`, then `Data`, then `Close` —
+    /// all queued onto the same frame channel by one task, hence strictly in
+    /// order.
+    ///
+    /// `Open` used to be sent from a separate task, so on the wake path (socket
+    /// already sitting in the accept queue with a whole request buffered) the
+    /// first `Data` frames could overtake it. The relay has no session for them
+    /// yet: it silently drops those frames and closes the leg — the peer service
+    /// then sees headers + a short body + EOF.
+    fn pump(&self, sid: u32, mut rh: OwnedReadHalf, info: OpenInfo) {
+        let tx = self.tx.clone();
         tokio::spawn(async move {
+            if tx.send(Frame::open(sid, &info)).await.is_err() {
+                return;
+            }
             let mut buf = vec![0u8; 8 * 1024];
-            let mut rh = rh;
             loop {
                 match rh.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         tracing::debug!(sid, n, "sock->relay");
                         if tx.send(Frame::data(sid, buf[..n].to_vec())).await.is_err() {
-                            break;
+                            return;
                         }
                     }
                 }
             }
-            let _ = tx.try_send(Frame::close(sid));
+            // awaited, not try_send: a dropped Close leaves the other leg hanging
+            let _ = tx.send(Frame::close(sid)).await;
         });
     }
 
     /// Local client connected to one of our listen ports -> open an initiator leg.
     fn open_out(&self, mapping_id: &str, sock: TcpStream) {
         let sid = self.alloc_sid();
-        self.register(sid, sock);
+        let rh = self.attach(sid, sock);
         let info = OpenInfo { mapping: mapping_id.to_string(), sid: None, from: self.cfg.device.clone() };
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let _ = tx.send(Frame::open(sid, &info)).await;
-        });
+        self.pump(sid, rh, info);
     }
 
     /// Relay says a peer wants our local target (OpenIn / Wake entry).
     fn open_in(&self, sid64: u64, mapping: &str, target: &str) {
-        let tx = self.tx.clone();
-        let keepalive_tx = self.tx.clone();
+        let t = self.clone();
         let mapping = mapping.to_string();
         let target = target.to_string();
-        let device = self.cfg.device.clone();
-        let next_sid = self.next_sid.clone();
-        let router = self.router.clone();
-        let active = self.active.clone();
         tokio::spawn(async move {
             let sock = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&target)).await {
                 Ok(Ok(s)) => {
@@ -254,41 +324,20 @@ impl Tunnel {
                     s
                 }
                 Ok(Err(e)) => {
-                    let _ = tx.try_send(Frame::ctrl(&ControlMsg::OpenErr { sid: sid64, reason: e.to_string() }));
+                    let _ = t.tx.try_send(Frame::ctrl(&ControlMsg::OpenErr { sid: sid64, reason: e.to_string() }));
                     return;
                 }
                 Err(_) => {
-                    let _ = tx.try_send(Frame::ctrl(&ControlMsg::OpenErr { sid: sid64, reason: "connect timeout".into() }));
+                    let _ = t.tx.try_send(Frame::ctrl(&ControlMsg::OpenErr { sid: sid64, reason: "connect timeout".into() }));
                     return;
                 }
             };
-            let sid = next_sid.fetch_add(2, Ordering::Relaxed);
-            let info = OpenInfo { mapping, sid: Some(sid64), from: device };
-            // register local pipe
-            let (rh, wh) = sock.into_split();
-            let (stx, srx) = mpsc::channel::<Vec<u8>>(64);
-            tokio::spawn(sock_writer_task(wh, srx));
-            active.fetch_add(1, Ordering::Relaxed);
-            router.lock().unwrap().insert(sid, stx);
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8 * 1024];
-                let mut rh = rh;
-                loop {
-                    match rh.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            tracing::debug!(sid, n, "sock->relay");
-                            if tx2.send(Frame::data(sid, buf[..n].to_vec())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = tx2.try_send(Frame::close(sid));
-            });
-            let _ = tx.send(Frame::open(sid, &info)).await;
-            let _ = keepalive_tx.try_send(Frame::ctrl(&ControlMsg::Ping)); // refresh relay activity clock
+            let sid = t.alloc_sid();
+            let info = OpenInfo { mapping, sid: Some(sid64), from: t.cfg.device.clone() };
+            // attach registers the router entry first; pump then queues Open -> Data -> Close
+            let rh = t.attach(sid, sock);
+            t.pump(sid, rh, info);
+            let _ = t.tx.try_send(Frame::ctrl(&ControlMsg::Ping)); // refresh relay activity clock
         });
     }
 }
@@ -311,19 +360,16 @@ where
     tx
 }
 
-/// Pump one tunnel over the read half `r`; frames leave through `tx`
+/// Pump one tunnel over the frame stream `rx`; frames leave through `tx`
 /// (fed by `spawn_writer`). Returns when the link dies, the ondemand idle
 /// window expires, or the heartbeat is lost.
-async fn tunnel_run<R>(
+async fn tunnel_run(
     cfg: Arc<Config>,
-    mut r: R,
+    mut rx: FramRx,
     tx: mpsc::Sender<Frame>,
     wake: Vec<WakeEntry>,
     slots: &[ListenerSlot],
-) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-{
+) -> Result<()> {
     let t = Tunnel {
         cfg,
         tx: tx.clone(),
@@ -379,7 +425,8 @@ where
         };
         let deadline = next_ping.min(idle_deadline);
         let wait = deadline.saturating_duration_since(now);
-        match tokio::time::timeout(wait, read_frame(&mut r)).await {
+        // cancelling `recv` loses nothing, unlike cancelling a read in flight
+        match tokio::time::timeout(wait, next_frame(&mut rx)).await {
             Err(_) => {
                 // timeout: ping tick, or tunnel deadline (idle exit / heartbeat loss)
                 if next_ping <= Instant::now() && idle_deadline > Instant::now() {
@@ -411,7 +458,7 @@ where
                     FrameType::Data => {
                         let stx = t.router.lock().unwrap().get(&f.stream).cloned();
                         match stx {
-                            Some(mut stx) => {
+                            Some(stx) => {
                                 if stx.send(f.payload).await.is_err() {
                                     t.router.lock().unwrap().remove(&f.stream);
                                     t.active.fetch_sub(1, Ordering::Relaxed);
@@ -439,10 +486,7 @@ where
 /* ------------------------------ main loop ---------------------------- */
 
 /// Handshake + map/allow replay on a fresh (or poll-upgraded) connection.
-async fn hello_and_replay<IO>(cfg: &Config, io: &mut IO, tx: &mpsc::Sender<Frame>) -> Result<()>
-where
-    IO: AsyncRead + Unpin,
-{
+async fn hello_and_replay(cfg: &Config, rx: &mut FramRx, tx: &mpsc::Sender<Frame>) -> Result<()> {
     let hello = ControlMsg::Hello {
         device: cfg.device.clone(),
         token: cfg.token.clone(),
@@ -452,7 +496,7 @@ where
     };
     tx.send(Frame::ctrl(&hello)).await?;
     // expect Ok
-    match read_frame(io).await? {
+    match next_frame(rx).await? {
         f if f.ftype == FrameType::Ctrl => match f.msg()? {
             ControlMsg::Ok => {}
             ControlMsg::Error { code, msg } => return Err(anyhow!("hello rejected: {code} {msg}")),
@@ -570,14 +614,16 @@ async fn serve_always(cfg: Arc<Config>, slots: Vec<ListenerSlot>) -> Result<()> 
 }
 
 /// handshake + tunnel_run over one owned (read, write) half pair.
-async fn run_tunnel_on<R, W>(cfg: Arc<Config>, mut r: R, w: W, wake: Vec<WakeEntry>, slots: &[ListenerSlot]) -> Result<()>
+async fn run_tunnel_on<R, W>(cfg: Arc<Config>, r: R, w: W, wake: Vec<WakeEntry>, slots: &[ListenerSlot]) -> Result<()>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let tx = spawn_writer(w);
-    hello_and_replay(&cfg, &mut r, &tx).await?;
-    tunnel_run(cfg, &mut r, tx, wake, slots).await
+    // the reader task owns the read half; it is never cancelled mid-frame
+    let (mut rx, _reader) = spawn_reader(r);
+    hello_and_replay(&cfg, &mut rx, &tx).await?;
+    tunnel_run(cfg, rx, tx, wake, slots).await
 }
 
 /// ondemand: poll; if woken, reuse this connection as the tunnel.
@@ -592,17 +638,18 @@ async fn poll_and_serve(cfg: Arc<Config>, slots: Vec<ListenerSlot>) -> Result<bo
 }
 
 /// poll phase on a fresh connection; on wake, reuse it as the tunnel.
-async fn poll_and_maybe_serve<R, W>(cfg: Arc<Config>, mut r: R, w: W, slots: &[ListenerSlot]) -> Result<bool>
+async fn poll_and_maybe_serve<R, W>(cfg: Arc<Config>, r: R, w: W, slots: &[ListenerSlot]) -> Result<bool>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let tx = spawn_writer(w);
-    let wake = poll_phase(&cfg, &mut r, &tx).await?;
+    let (mut rx, _reader) = spawn_reader(r);
+    let wake = poll_phase(&cfg, &mut rx, &tx).await?;
     match wake {
         None => Ok(false),
         Some(wake) => {
-            tunnel_run(cfg, &mut r, tx, wake, slots).await?;
+            tunnel_run(cfg, rx, tx, wake, slots).await?;
             Ok(true)
         }
     }
@@ -610,10 +657,7 @@ where
 
 /// Hello + registrations + Poll on an already-connected stream.
 /// Returns Some(entries) on wake, None on idle.
-async fn poll_phase<IO>(cfg: &Config, r: &mut IO, tx: &mpsc::Sender<Frame>) -> Result<Option<Vec<WakeEntry>>>
-where
-    IO: AsyncRead + Unpin,
-{
+async fn poll_phase(cfg: &Config, rx: &mut FramRx, tx: &mpsc::Sender<Frame>) -> Result<Option<Vec<WakeEntry>>> {
     tx.send(Frame::ctrl(&ControlMsg::Hello {
         device: cfg.device.clone(),
         token: cfg.token.clone(),
@@ -629,7 +673,7 @@ where
     }
     // wait for Wake/Idle, skipping registration acks
     loop {
-        let f = tokio::time::timeout(Duration::from_secs(15), read_frame(r)).await??;
+        let f = tokio::time::timeout(Duration::from_secs(15), next_frame(rx)).await??;
         if f.ftype != FrameType::Ctrl {
             continue;
         }

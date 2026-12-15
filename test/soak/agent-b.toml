@@ -1,0 +1,18 @@
+server = "127.0.0.1:24433"
+device = "pc-b"
+token = "tok-b-456"
+mode = "ondemand"
+poll_interval_s = 2
+idle_exit_s = 300
+heartbeat_s = 2
+tls = false
+
+[[mapping]]
+id = "echo"
+peer = "laptop-a"
+listen = "127.0.0.1:25002"
+peer_target = "127.0.0.1:25099"
+
+[[allow]]
+port = "127.0.0.1:25099"
+from = "laptop-a"

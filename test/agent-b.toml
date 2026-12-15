@@ -3,7 +3,7 @@ device = "pc-b"
 token = "tok-b-456"
 mode = "ondemand"
 poll_interval_s = 5
-idle_exit_s = 10
+idle_exit_s = 300
 tls = false
 
 [[mapping]]

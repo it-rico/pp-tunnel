@@ -45,7 +45,23 @@ cargo run -p ptun-agent  -- --config test/agent-a.toml
 echo hi | nc 127.0.0.1 25001
 ```
 
-第二轮连接用来验证 B 空闲退出后能被重新唤醒（`idle_exit_s` 之后再来一次即可）。
+第二轮连接用来验证 B 空闲退出后能被重新唤醒（`idle_exit_s` 之后再来一次即可；默认已是 300s，
+想快点看到退出就把 `idle_exit_s` 临时改成 5）。
+
+## 流量浸泡测试（body 不削断）
+
+`test/soak/` 下的三件套 + 一个**故意把字节流切成 97 字节一片**的 TCP 代理：客户端每个请求
+推 1–4 MB body，目标服务比对 `Content-Length` 与实际收到的字节数，正是线上那条
+"the request body ended before Content-Length bytes arrived" 的复现手段。
+
+```powershell
+cargo build --release
+test/soak/run.ps1 -Seconds 150 -MB 1     # 期望：0 bad / frame errors: none
+test/soak/run.ps1 -Seconds 75  -Old      # 用 target\debug 里的旧二进制跑：会复现 unknown frame type + 400
+```
+
+为什么要代理：loopback 上整个帧通常一次 read 就到齐，`read_exact` 不会停在帧中间，那个
+被 `timeout` 取消导致的丢字节 bug 在本地根本发不出来；把流切碎后才会频繁停在帧中间。
 
 ## 公网部署（relay 在 VPS）
 
