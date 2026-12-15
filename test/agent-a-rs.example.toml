@@ -1,8 +1,8 @@
-# 示例：always 模式的一台机器（A 端）连公网 relay。
+# 示例：always 模式的一台机器（A 端 = 远端 PC）连公网 relay。
 # 复制成 test/agent-a-rs.toml（已被 .gitignore 忽略）再填真实 token。
 server = "203.0.113.10:10443"
-device = "sim-a"
-token = "<TOKEN_SIM_A>"
+device = "pc-a"
+token = "<TOKEN_PC_A>"
 mode = "always"
 heartbeat_s = 30
 tls = true
@@ -13,9 +13,21 @@ tls = true
 # 路径可以是绝对路径，或相对于 agent 进程的工作目录。
 tls_ca_cert = 'test/relayd-rs.crt'
 
-# 本地 25001 收到的客户端流量 -> relay -> peer 的 127.0.0.1:25099
+# 一个 [[mapping]] = 一个端口：listen 是本机（发起端，这里是远端 PC）的入口端口，
+# peer_target 是 peer 那台机器上真正提供服务的地址。要多端口就写多段，id 在本机唯一。
+# peer_target 的端口落在 relay 的 auto_allow_from..auto_allow_to（默认 8000-8999）
+# 之内时对端免配置；否则要在对端的 agent.toml 里写对应的 [[allow]]。
+
+# 对端 127.0.0.1:8801 的服务 -> 本机 127.0.0.1:11801
 [[mapping]]
-id = "echo"
+id = "p8801"
 peer = "pc-b"
-listen = "127.0.0.1:25001"
-peer_target = "127.0.0.1:25099"
+listen = "127.0.0.1:11801"
+peer_target = "127.0.0.1:8801"
+
+# 对端 127.0.0.1:8802 的服务 -> 本机 127.0.0.1:11802
+[[mapping]]
+id = "p8802"
+peer = "pc-b"
+listen = "127.0.0.1:11802"
+peer_target = "127.0.0.1:8802"

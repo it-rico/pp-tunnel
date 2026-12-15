@@ -1,4 +1,4 @@
-# 示例：ondemand 模式的一台机器（B 端，不能常驻连接）连公网 relay。
+# 示例：ondemand 模式的一台机器（B 端 = 被叫方，不能常驻连接）连公网 relay。
 # 复制成 test/agent-b-rs.toml（已被 .gitignore 忽略）再填真实 token。
 server = "203.0.113.10:10443"
 device = "pc-b"
@@ -10,17 +10,14 @@ heartbeat_s = 30
 tls = true
 tls_ca_cert = 'test/relayd-rs.crt'   # 锁定 relay 证书，见 agent-a-rs.example.toml 说明
 
-# 对外暴露本机 127.0.0.1:25099 的服务；peer 发起时由 relay 唤醒本 agent
-[[mapping]]
-id = "echo"
-peer = "sim-a"
-listen = "127.0.0.1:25002"
-peer_target = "127.0.0.1:25099"
+# 只当被叫方时不需要 [[mapping]]：relay 的 open_initiator() 只查发起方的 mapping，
+# 被叫方只要 ACL 放行即可（被唤醒后直接连 peer_target）。
 
-# 显式白名单：允许 sim-a 访问本机 127.0.0.1:25099。
+# 显式白名单：允许 pc-a 访问本机 127.0.0.1:25099。
 # 注意 port 必须与发起方 mapping 的 peer_target 字符串完全一致。
 # peer_target 端口若落在 relay 的 auto_allow_from..auto_allow_to
-# （默认 8000-8999）内，这段 [[allow]] 可以省略。
+# （默认 8000-8999）内，这段 [[allow]] 可以省略 —— 也就是说本机把服务放在
+# 8000-8999 段里时，本文件除了 device/token/证书什么都不用写。
 [[allow]]
 port = "127.0.0.1:25099"
-from = "sim-a"
+from = "pc-a"

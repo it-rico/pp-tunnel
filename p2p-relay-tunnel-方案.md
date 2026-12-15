@@ -206,8 +206,12 @@ ondemand_stale_factor      = 3     # 超发 poll_interval×N 判定 unreachable
   时免配 `[[allow]]` 直接放行；设 0/0 关闭。仅对已注册设备生效，不削弱 token 与 ACL 其它层。
 - 当前生产注册表（2026-12-15 起）：只有 `pc-a`（Windows 远端 PC，`always`）与
   `pc-b`（本机，`ondemand` poll 5s）；早期用于联调的模拟端 `sim-a` 已从注册表删除，
-  旧 token 现返回 auth 错误。生产方向为单向：pc-a 本地监听 `127.0.0.1:25001` →
-  经 relay → 本机 `127.0.0.1:25099`；本机作为被叫方只有 `[[allow]]`，无本地 `[[mapping]]`。
+  旧 token 现返回 auth 错误。生产方向为单向「远端 → 本机」：远端 pc-a 的一个
+  `[[mapping]]` 对应一个端口（远端 `listen` ↔ 本机 `peer_target`），要多端口就写多段；
+  本机作为被叫方只需 `[[allow]]`（目标端口落在 8000–8999 时连 `[[allow]]` 都不用写），
+  无需任何本地 `[[mapping]]`。已实测：远端 `127.0.0.1:11801` → 本机 `127.0.0.1:8801`
+  上的真实 HTTP 服务（冷启动唤醒与热态各多轮，均拿到 `Server: Kestrel` 响应）；
+  段外端口（如 7000）未放行时 relay 正确返回 `denied`。
 - 本机部署：`C:\Users\rico\ptun\`（exe + agent.toml + ca.crt + run.cmd 日志包装），
   开机自启用 Startup 文件夹快捷方式（计划任务 `schtasks` 在本机需 UAC 管理员，故不用）；
   远端 PC 指引见 `docs/deploy-remote-pc-windows.md`。

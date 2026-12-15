@@ -1,14 +1,15 @@
 # 远端 PC（pc-a / Windows）部署指引
 
-拓扑（本期只开了一个方向）：
+拓扑（当前只开了一个方向：远端 → 本机）：
 
 ```
-远端 PC 上的应用 -> 127.0.0.1:25001（本机 pc-a agent 监听）
-        --TLS--> relay(rs: 144.225.8.154:10443) --TLS--> 本机 pc-b agent -> 127.0.0.1:25099
+远端 PC 上的应用 -> 127.0.0.1:11801（远端 pc-a agent 监听）
+        --TLS--> relay(rs: 144.225.8.154:10443) --TLS--> 本机 pc-b agent -> 127.0.0.1:8801
 ```
 
-即：**远端 PC 的本地客户端访问本机 25099 上的服务**。远端 PC 只需向外发起连接，
-不需要公网 IP、不需要开放任何入站端口、防火墙不用加规则。
+即：**远端 PC 上的应用访问本机的服务**。本机 `8000–8999` 里的任意端口都能映射到远端 PC 的
+任意端口（一个 `[[mapping]]` 一个端口，要几个写几个）。远端 PC 只需向外发起连接，不需要公网
+IP、不需要开放任何入站端口、防火墙不用加规则。
 
 ## 0. 参数
 
@@ -18,8 +19,9 @@
 | 本设备名 | `pc-a` |
 | 本设备 token | `c13dd35e16e9478a22c463a677f02cb6` |
 | 连接模式 | `always`（常驻） |
-| 本地入口端口 | `127.0.0.1:25001` |
-| 目标（对端机器上的地址） | `127.0.0.1:25099` |
+| 映射模型 | 一个 `[[mapping]]` = 一个端口：远端本地入口 `listen` ↔ 本机服务地址 `peer_target`；要多端口就写多段 |
+| 本机端口段 | 落在 `8000–8999` 的本机端口由 relay 自动放行，本机零配置；段外端口需在本机 `agent.toml` 里加 `[[allow]]` |
+| 举例 | 本机 `127.0.0.1:8801` 的服务 → 远端 `127.0.0.1:11801` |
 
 token 等同于设备身份，`agent.toml` 请按机密文件对待（不要截图/贴群里）。
 
@@ -79,18 +81,33 @@ heartbeat_s = 30
 tls = true
 tls_ca_cert = 'C:\ptun\ca.crt'
 
-# 远端 PC 上的应用连 127.0.0.1:25001，流量经 relay 送到本机的 127.0.0.1:25099
+# 一个 [[mapping]] = 一个端口；要几个端口就写几段，id 在本机内唯一。
+
+# 本机 127.0.0.1:8801 的服务 -> 远端 127.0.0.1:11801
 [[mapping]]
-id = "echo"
+id = "p8801"
 peer = "pc-b"
-listen = "127.0.0.1:25001"
-peer_target = "127.0.0.1:25099"
+listen = "127.0.0.1:11801"
+peer_target = "127.0.0.1:8801"
+
+# 本机 127.0.0.1:8802 的服务 -> 远端 127.0.0.1:11802
+[[mapping]]
+id = "p8802"
+peer = "pc-b"
+listen = "127.0.0.1:11802"
+peer_target = "127.0.0.1:8802"
 ```
 
-要换服务就改这两行：`listen` 是远端 PC 本地的入口端口，`peer_target` 是**本机**上
-真正的目标地址。注意 `peer_target` 的端口必须被对端 ACL 放行：落在
-`8000–8999` 内由 relay 自动放行；否则要在本机的 `agent.toml` 里加
-`[[allow]] port = "<与 peer_target 完全一致的字符串>" from = "pc-a"`。
+含义：`listen` 是**远端 PC 本地**的入口端口（远端上的应用连它），`peer_target` 是**本机**上
+真正提供服务的地址；方向永远是「远端 → 本机」。规则：
+
+- `peer_target` 端口落在 `8000–8999` → relay 自动放行，**本机什么都不用改**（建议把要暴露的
+  本机服务都放这一段）。
+- 落在这一段外 → 要在本机的 `agent.toml` 里加
+  `[[allow]] port = "<与 peer_target 完全一致的字符串>" from = "pc-a"`，并重启本机 agent。
+- `listen` 端口不能被远端 PC 上别的东西占用，否则日志里报 `bind ... failed`。
+- 默认只绑 `127.0.0.1`（只有远端 PC 本机的程序能用）。要远端 PC 局域网里其他机器也能用，
+  写 `listen = "0.0.0.0:11801"` 并在远端防火墙放行该端口。
 
 ## 4. `C:\ptun\run.cmd`
 
@@ -116,21 +133,37 @@ schtasks /run /tn "ptun-agent"
 :: 1) agent 起来了
 tasklist | findstr ptun-agent
 
-:: 2) 入口端口在听
-netstat -ano | findstr 25001
+:: 2) 入口端口在听（换成你自己的 listen 端口，如 11801）
+netstat -ano | findstr 11801
 
 :: 3) 日志里没有反复的 WARN（文件：C:\ptun\agent.log）
 ```
 
-打通验证（本机的 `127.0.0.1:25099` 上要先有服务在监听）：在远端 PC 上
+打通验证（本机的目标端口上要有服务在监听）。假设本机 `127.0.0.1:8801` 上是 HTTP 服务，
+在远端 PC 上：
 
-```powershell
-$c = New-Object IO.Sockets.TcpClient('127.0.0.1', 25001)
-$s = $c.GetStream(); $w = New-Object IO.StreamWriter($s); $w.WriteLine('hello-tunnel'); $w.Flush()
-$r = New-Object IO.StreamReader($s); $r.ReadLine()
+```bat
+curl.exe http://127.0.0.1:11801/
 ```
 
-回显 `hello-tunnel` 即通。也可以直接把这个口当普通 TCP 服务用（HTTP/SSH 之类都可以）。
+能拿到本机服务返回的内容即通（实测：本机 `ps-server` 在 8801，远端 11801 直接拿到
+`HTTP/1.1 ... Server: Kestrel` 响应）。非 HTTP 服务用对应的客户端连 `127.0.0.1:11801` 就行。
+
+## 6.5 加端口 / 改端口
+
+- **加一个本机 8000–8999 内的端口**：只在远端 `agent.toml` 追加一段 `[[mapping]]`
+  （`id` 唯一、`listen` 不撞），然后重启远端 agent：
+
+  ```bat
+  taskkill /im ptun-agent.exe /f
+  schtasks /run /tn "ptun-agent"
+  ```
+
+  **本机不需要任何改动、也不用重启**（8000–8999 由 relay 自动放行）。
+- **改映射**：改那两行（`listen` / `peer_target`）后重启远端 agent。
+- **删映射**：删掉那一段 `[[mapping]]` 后重启远端 agent。
+- **要映射的本机端口不在 8000–8999**：先在本机 `agent.toml` 加对应 `[[allow]]` 并重启本机
+  agent，再去远端加 `[[mapping]]`。
 
 ## 7. 故障对照
 
@@ -139,6 +172,7 @@ $r = New-Object IO.StreamReader($s); $r.ReadLine()
 | `WARN tunnel failed: invalid peer certificate: BadSignature` | `ca.crt` 不是当前 relay 的那份（拿错文件，或 VPS 换过身份）。重新取证书并核对指纹 |
 | `invalid peer certificate: Other`（有效期类） | 本机系统时钟不对，先校时 |
 | `WARN relay error code=auth` | `device`/`token` 与 VPS `/opt/ptun/relayd.toml` 不一致 |
-| 连上但访问 25001 报 `peer_unreachable` | 本机 agent 没在轮询（掉线/关机/被杀），或本机 `[[allow]]` 没写对 |
-| 连上但访问被拒 `denied` | `[[allow]].port` 必须与发起方 `peer_target` **字符串完全一致**（含 `127.0.0.1:` 前缀）；或把目标端口挪到 8000–8999 免配置 |
+| 连上但访问 `11801` 立刻断（收到 0 字节） | 本机目标端口上没有服务在监听（本机连不上目标会立刻回错并断开，这是正常的快速失败，不是挂住） |
+| 访问挂住直到超时 + `peer_unreachable` | 本机 agent 没在轮询（掉线/关机/被杀），或本机 `[[allow]]` 没写对 |
+| 日志 `relay error code=denied` | `[[allow]].port` 必须与发起方 `peer_target` **字符串完全一致**（含 `127.0.0.1:` 前缀）；或把目标端口挪到 8000–8999 免配置 |
 | 首次访问慢 | `always` 模式无轮询等待；若对端是 `ondemand`（本机就是），首包最多等一个 `poll_interval_s`（本机现为 5s） |
