@@ -424,7 +424,9 @@ where
                         Some(rsid) => open_responder(&mut st, &device, f.stream, rsid, &tx, &mut jobs),
                     }
                 }
-                FrameType::Data => {
+                // Kx frames are end-to-end key exchange between the agents;
+                // the relay only routes them, exactly like Data.
+                FrameType::Data | FrameType::Kx => {
                     if let Some((sid, a2b, ptx)) = route_data(&mut st, &device, &f) {
                         match ptx {
                             Some(t) => jobs.push(Job::Drain { sid, a2b, tx: t }),
@@ -433,7 +435,7 @@ where
                     } else {
                         // No session for this stream yet: the leg's Open has not
                         // arrived (or the session is gone) and the data is lost.
-                        tracing::warn!(%device, stream = f.stream, "data before open / for dead leg, dropping leg");
+                        tracing::warn!(%device, stream = f.stream, "data/kx before open or for dead leg, dropping leg");
                         jobs.push(Job::Send(tx.clone(), Frame::close(f.stream)));
                     }
                 }

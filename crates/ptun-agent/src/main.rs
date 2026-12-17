@@ -485,6 +485,9 @@ async fn tunnel_run(
                         }
                     }
                     FrameType::Open => tracing::warn!("unexpected Open frame from relay"),
+                    // E2E key exchange: only meaningful once e2e_secret is set on
+                    // both ends; without E2E support here the frame is inert.
+                    FrameType::Kx => tracing::warn!(stream = f.stream, "Kx frame but e2e not enabled, ignoring"),
                 }
             }
         }

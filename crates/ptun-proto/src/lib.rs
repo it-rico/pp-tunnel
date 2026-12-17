@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const HDR_LEN: usize = 9;
 pub const MAX_PAYLOAD: usize = 16 * 1024;
 pub const PROTO_VER: u32 = 1;
+/// Size of a `Kx` frame payload (one X25519 public key).
+pub const KX_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameType {
@@ -21,6 +23,10 @@ pub enum FrameType {
     Open = 2,
     Data = 3,
     Close = 4,
+    /// End-to-end key-exchange frame between the two agents (relay merely
+    /// routes it like Data). Payload is exactly `KX_LEN` bytes: an X25519
+    /// public key. It is opaque to the relay and never carries app data.
+    Kx = 5,
 }
 
 impl FrameType {
@@ -30,6 +36,7 @@ impl FrameType {
             2 => Ok(FrameType::Open),
             3 => Ok(FrameType::Data),
             4 => Ok(FrameType::Close),
+            5 => Ok(FrameType::Kx),
             other => Err(anyhow!("unknown frame type {other}")),
         }
     }
@@ -54,6 +61,9 @@ impl Frame {
     }
     pub fn close(stream: u32) -> Self {
         Self { ftype: FrameType::Close, stream, payload: Vec::new() }
+    }
+    pub fn kx(stream: u32, pub_key: &[u8]) -> Self {
+        Self { ftype: FrameType::Kx, stream, payload: pub_key.to_vec() }
     }
     pub fn msg(&self) -> Result<ControlMsg> {
         Ok(serde_json::from_slice(&self.payload)?)
