@@ -4,7 +4,7 @@ server = "203.0.113.10:10443"
 device = "pc-b"
 token = "<TOKEN_PC_B>"
 mode = "ondemand"        # 低频轮询；被叫时由 relay 唤醒并升级为持久连接
-poll_interval_s = 5      # 轮询周期 = 首包延迟上限
+poll_interval_s = 300      # 静默期轮询上限；任何活跃后回到 5s 快速轮询再阶梯退避
 idle_exit_s = 10         # 无流量后退出回轮询
 heartbeat_s = 30
 tls = true

@@ -34,6 +34,10 @@ struct Config {
     #[serde(default = "d_mode")]
     mode: Mode,
     #[serde(default = "d_pi")]
+    /// ondemand: the quiet-period poll ceiling. Cadence starts at 5s after
+    /// any activity (wake or failed attempt) and ladder-backs (5/10/20/40/
+    /// 80/160/300s, capped by this value) while the relay keeps answering
+    /// Idle. Default 5 = plain fixed 5s polling.
     poll_interval_s: u64,
     /// ondemand only: how long the tunnel stays up after the last frame before
     /// dropping back to polling. Keep it well above any real request duration,
@@ -160,8 +164,12 @@ fn tls_connector(ca_cert: Option<&str>) -> Result<Arc<TlsConnector>> {
     Ok(tc)
 }
 
+/// Explicit connect timeout: the OS default (~16-21s on Windows) would
+/// overrun a 5s poll cadence and make the fast-poll regime meaningless.
 async fn connect_plain(cfg: &Config) -> Result<TcpStream> {
-    let tcp = TcpStream::connect(&cfg.server).await?;
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&cfg.server))
+        .await
+        .map_err(|_| anyhow!("connect {} timed out", cfg.server))??;
     tcp.set_nodelay(true)?;
     Ok(tcp)
 }
@@ -491,7 +499,7 @@ async fn hello_and_replay(cfg: &Config, rx: &mut FramRx, tx: &mpsc::Sender<Frame
         device: cfg.device.clone(),
         token: cfg.token.clone(),
         mode: cfg.mode,
-        poll_interval_s: cfg.poll_interval_s,
+        poll_interval_s: cfg.poll_interval_s.min(5),
         ver: ptun_proto::PROTO_VER,
     };
     tx.send(Frame::ctrl(&hello)).await?;
@@ -571,18 +579,37 @@ async fn main() -> Result<()> {
     }
 
     if cfg.mode == Mode::Ondemand {
+        // Adaptive poll cadence: 5s fast polling right after any activity
+        // (wake, or a failed attempt that might succeed on retry), then a
+        // ladder back to the configured quiet interval. The quiet window is
+        // where the remote is statistically silent, so cheap slow polls rule.
+        const LADDER: [u64; 7] = [5, 10, 20, 40, 80, 160, 300];
+        let quiet = cfg.poll_interval_s.max(5); // idle ceiling (config)
+        let mut rung = 0usize; // index into LADDER, clamped by quiet
+        let mut prev_err = false; // so only the FIRST failure snaps to 5s
         loop {
             let started = Instant::now();
-            let mut woke = false;
-            match poll_and_serve(cfg.clone(), slots.clone()).await {
-                Ok(w) => woke = w,
-                Err(e) => tracing::warn!("poll cycle failed: {e}"),
+            let outcome = poll_and_serve(cfg.clone(), slots.clone()).await;
+            if let Err(e) = &outcome {
+                tracing::warn!("poll cycle failed: {e}");
             }
-            let base = Duration::from_secs(cfg.poll_interval_s);
-            // if we just woke up and the tunnel died quickly, retry sooner
-            let pause = if woke && started.elapsed() < base / 2 { Duration::from_secs(5) } else { base };
-            let elapsed = started.elapsed();
-            tokio::time::sleep(pause.saturating_sub(elapsed)).await;
+            let woke = matches!(outcome, Ok(true));
+            let is_err = outcome.is_err();
+            if woke {
+                rung = 0; // woken: remote was here, resume fast polling
+            } else if is_err && !prev_err {
+                rung = 0; // first failure after a good link: retry at 5s
+            } else {
+                // idle, or a repeat failure during an outage: climb the ladder
+                rung = (rung + 1).min(LADDER.len() - 1);
+            }
+            prev_err = is_err;
+            let pause = LADDER[rung].min(quiet);
+            tracing::debug!(pause, rung, "next poll");
+            // measured from poll start so a long-lived woken tunnel does not
+            // delay the next cycle; saturating so suspend cannot burst-fire
+            let sleep = Duration::from_secs(pause).saturating_sub(started.elapsed());
+            tokio::time::sleep(sleep).await;
         }
     } else {
         let mut backoff = 1u64;
@@ -662,7 +689,7 @@ async fn poll_phase(cfg: &Config, rx: &mut FramRx, tx: &mpsc::Sender<Frame>) -> 
         device: cfg.device.clone(),
         token: cfg.token.clone(),
         mode: cfg.mode,
-        poll_interval_s: cfg.poll_interval_s,
+        poll_interval_s: cfg.poll_interval_s.min(5),
         ver: ptun_proto::PROTO_VER,
     }))
     .await?;

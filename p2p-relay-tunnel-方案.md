@@ -108,12 +108,12 @@ device { id, mode: always|ondemand, poll_interval_s,
 
 **mode=ondemand（低频轮询）：**
 
-1. 每 `poll_interval_s`（建议 60–300s）agent 建一次 TLS 连接（session ticket 缩略握手，开销一两个 RTT），在控制流发 `{"t":"poll"}`：
+1. **自适应轮询节律（已实现）**：`poll_interval_s` 是静默期上限。任何活跃（收到 `Wake`；或好链路后的首次连接失败）后从 5s 快速轮询起步，之后每收到一次 `Idle`（或宕机期间的连续失败）沿阶梯上移一档：5→10→20→40→80→160→300s，封顶于 `poll_interval_s`。每轮 agent 建一次 TLS 连接（session ticket 缩略握手，开销一两个 RTT），在控制流发 `{"t":"poll"}`：
    - 无待办 → VPS 回 `{"t":"idle"}`，连接即关，本轮结束；
    - 有入访 → 回 `{"t":"wake","pending":[{"id":"m1","from":"laptop-a","sessions":2}]}`。
 2. **poll-as-connect**：收到 `wake` 的那条 TLS 连接**就地升级为隧道连接**（同一条连接上起 yamux、走 `hello{resume}`、重放映射），省一次握手；此后与 always 模式完全等同 —— 配对挂起会话、继续接收新会话、本设备反向发起映射都走它。
 3. **闲置退出**：隧道上活跃会话归 0 且 `idle_exit_s`（默认 30s）无流量 → agent 主动断开回到轮询节律。期间新入访重新进 pending 等下轮唤醒。
-4. **VPS 挂起队列**：对 ondemand peer 发起会话时，VPS 先 accept 发起方 TCP 连接挂起（每 mapping ≤16，满则拒 `backpressure`；超过 `pending_timeout_s` 未唤醒则断开发起方并回 `peer_unreachable`）。唤醒配对后挂起连接直接进 splice，对发起方应用透明。
+4. **VPS 挂起队列**：对 ondemand peer 发起会话时，VPS 先 accept 发起方 TCP 连接挂起（每 mapping ≤16，满则拒 `backpressure`；超过 `pending_timeout_s` 未唤醒则断开发起方并回 `peer_unreachable`——**必须 ≥ B 端静默期轮询上限**，否则静默期首包会先被清扫）。唤醒配对后挂起连接直接进 splice，对发起方应用透明。
 5. **可达性判定**：`now − last_poll > 3×poll_interval` → `unreachable`；`ctl list` 和发起方得到明确状态（`standby(≤Xs)` / `unreachable`），CLI 可提示 `peer ondemand, next wake ≤ Xs`，而不是盲等。
 6. ondemand 设备**主动**访问 peer 不受节律限制：想连就立即建隧道连上，无需等轮询。
 
@@ -189,7 +189,7 @@ data        = "/var/lib/relayd/state.json"
 rate_limit_per_device_mbps = 30
 idle_stream_timeout_s      = 60
 heartbeat_interval_s       = 30
-pending_timeout_s          = 90    # 等待 ondemand 设备唤醒的最大挂起时长
+pending_timeout_s          = 330    # 等待 ondemand 设备唤醒的最大挂起时长（须 ≥ B 端 poll_interval_s）
 ondemand_stale_factor      = 3     # 超发 poll_interval×N 判定 unreachable
 ```
 
