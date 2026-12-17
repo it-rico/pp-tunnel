@@ -109,6 +109,20 @@ peer_target = "127.0.0.1:8802"
 - 默认只绑 `127.0.0.1`（只有远端 PC 本机的程序能用）。要远端 PC 局域网里其他机器也能用，
   写 `listen = "0.0.0.0:11801"` 并在远端防火墙放行该端口。
 
+### 3.1 （可选）端到端加密 `e2e_secret`
+
+锁定 `ca.crt` 之后 VPS 已无法冒充 relay，但 **VPS 自己**仍能看到隧道内容
+（TLS 在 relay 终结）。要对 VPS 运营方也保密：两端 `agent.toml` 各写**同一句**
+`e2e_secret = "<口令>"`，两端 agent 同时重启。
+
+- 数据在隧道里再按会话加密一层（X25519 密钥交换 + ChaCha20-Poly1305），
+  relay 只转密切文；配对、端口、流量这类元数据它仍看得见。
+- 口令只要两端一致即可；VPS 不需要任何配置，也别把口令提交进 git。
+- **必须两端同时启用**：不一致或只一边启用 = 隧道 fail-closed（首包即断/
+  请求超时），不会明文泄露，但不可用。
+- 第一次启用前先把 VPS 的 `relayd` 升到新版（旧版不认识 Kx 帧会断隧道）：
+  顺序 = 升级 relayd → 两端换新 agent → 两端同时加 secret。
+
 ## 4. `C:\ptun\run.cmd`
 
 ```bat
@@ -180,6 +194,7 @@ curl.exe http://127.0.0.1:11801/
 | 对端 API 报 `custom API error (400): {"message":"the request body ended before Content-Length bytes arrived"}`，且日志里有 `WARN tunnel failed: tunnel read: unknown frame type NN`（NN 常是 48~122 的 ASCII 值） | **同一个故障**：agent 的读循环过去被 `timeout` 取消，`read_exact` 只读了一半的帧头就被丢弃，几个字节沉入水底 → 帧流错位 → 整条隧道重连 → 正在上传 body 的请求被削断。已于 2026-12-15 修复（读半交给一个不被取消的 reader task）。**两端 `ptun-agent` + VPS 上 `relayd` 都换新二进制**（协议未变，可以分开重启）；旧二进制下重试该请求即可 |
 | 日志 `WARN relay error code=session_gone` / 一大片 `data for unknown stream` | 同上故障的下游现象（隧道刚被拆，两边腿还在互相送数据），不是独立问题 |
 | ondemand 端的隧道每隔 ~30s 掉一次（旧 `relayd`） | 旧版 relay 对 ondemand 连接的读超时写死 30s，止 agent 的 `heartbeat_s = 30` 正好撞上。新版改为 `max(poll_interval*3, heartbeat*2) + 10`；升级 relay 前可先把 agent 的 `heartbeat_s` 调成 10 |
+| 配了 `e2e_secret` 后请求立刻 EOF 或超时 | 两端口令不一致，或只一边配了。日志里有 `WARN e2e open failed ...` 或 `WARN Kx frame but e2e not enabled`。两端同时配成一样，或两端同时删掉 |
 
 ## 8. 2026-12-15 修复了什么（升级时看这里）
 

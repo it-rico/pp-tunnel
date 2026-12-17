@@ -13,6 +13,11 @@ tls = true
 # 路径可以是绝对路径，或相对于 agent 进程的工作目录。
 tls_ca_cert = 'test/relayd-rs.crt'
 
+# （可选）端到端加密：两端写完全相同的口令，VPS 上就只能看到密文与元数据。
+# 必须两端同时启用（口令不一致或单边启用 = fail-closed 断隧道）。首次启用的
+# 升级顺序见 docs/deploy-remote-pc-windows.md §3.1。不写 = 不开 E2E（原行为）。
+# e2e_secret = "换成你的共享口令"
+
 # 一个 [[mapping]] = 一个端口：listen 是本机（发起端，这里是远端 PC）的入口端口，
 # peer_target 是 peer 那台机器上真正提供服务的地址。要多端口就写多段，id 在本机唯一。
 # peer_target 的端口落在 relay 的 auto_allow_from..auto_allow_to（默认 8000-8999）

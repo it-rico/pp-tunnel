@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use ring::{aead, agreement, hkdf};
+use sha2::Digest as _;
 use tokio_rustls::{
     rustls::{self, pki_types::ServerName},
     TlsConnector,
@@ -57,6 +59,16 @@ struct Config {
     /// rejects any other TLS endpoint; unset = skip verification (M1 behaviour).
     #[serde(default)]
     tls_ca_cert: Option<String>,
+    /// End-to-end shared secret (free-form string; SHA-256-normalised into
+    /// the session key material). BOTH ends must set the same value —
+    /// mismatch or one-side-only fails closed (first AEAD failure / missing
+    /// key exchange tears the leg down). Unset = pre-e2e behaviour (the
+    /// relay sees plaintext inside its own TLS).
+    #[serde(default)]
+    e2e_secret: Option<String>,
+    /// SHA-256 of e2e_secret, filled in main() after parsing.
+    #[serde(skip, default)]
+    e2e_key: Option<[u8; 32]>,
 }
 fn d_mode() -> Mode {
     Mode::Always
@@ -183,6 +195,265 @@ async fn connect_tls(cfg: &Config) -> Result<tokio_rustls::client::TlsStream<Tcp
     Ok(tls)
 }
 
+/* --------------------------------- e2e ---------------------------------
+ * Untrusted-relay payload encryption between the two agents: the relay
+ * (the VPS) only routes frames and only ever sees tag||ct payloads plus
+ * metadata (pairing, ports, sizes, timing).
+ *
+ * Handshake per session (keyed by each agent's own stream id):
+ *   initiator: Open -> Kx(our X25519 pub) ... peer Kx arrives
+ *   responder: Open ... peer Kx arrives -> derive -> Kx(our pub)
+ *   both:      HKDF-SHA256
+ *                ikm  = sha256(e2e_secret) || X25519-shared
+ *                salt = sha256("ptun-e2e-v1" || initiator_pub || responder_pub)
+ *              -> k-i2r / k-r2i   (ChaCha20-Poly1305 keys, per direction)
+ *              -> n-init / n-resp (4-byte nonce prefixes; nonce = prefix||BE ctr)
+ *
+ * The PSK is mixed into the key material, so an attacker on the relay
+ * cannot MITM the exchange by swapping public keys: ECDH still matches but
+ * both sides derive different keys and the first AEAD frame fails to open
+ * (fail closed: leg torn down).
+ *
+ * AAD = [frame type][BE32 wire payload length]. The stream id is excluded
+ * on purpose (the relay rewrites it mid-flight); the length is the WIRE
+ * length (tag||ct), identical bytes on the seal and the open side.
+ * ---------------------------------------------------------------------- */
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KxState {
+    Pending,
+    Ready,
+    Dead,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KxRole {
+    Initiator,
+    Responder,
+}
+
+const E2E_TAG: usize = 16; // ChaCha20-Poly1305 tag length
+
+fn e2e_aad(ftype: u8, wire_len: usize) -> [u8; 5] {
+    let mut a = [0u8; 5];
+    a[0] = ftype;
+    a[1..].copy_from_slice(&(wire_len as u32).to_be_bytes());
+    a
+}
+fn e2e_nonce(prefix: [u8; 4], ctr: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[..4].copy_from_slice(&prefix);
+    n[4..].copy_from_slice(&ctr.to_be_bytes());
+    n
+}
+fn take4(a: &[u8; 32]) -> [u8; 4] {
+    let mut x = [0u8; 4];
+    x.copy_from_slice(&a[..4]);
+    x
+}
+
+struct E2eKeys {
+    seal: aead::LessSafeKey,
+    open: aead::LessSafeKey,
+    seal_n: [u8; 4],
+    open_n: [u8; 4],
+    seal_ctr: u64,
+    open_ctr: u64,
+}
+
+/// E2E state of one tunnel session. Created when the leg opens (either
+/// role); completed by handle_kx when the peer's public key arrives.
+struct SessionCrypto {
+    role: KxRole,
+    our_pub: [u8; 32],
+    secret: [u8; 32],
+    privk: std::sync::Mutex<Option<agreement::EphemeralPrivateKey>>,
+    keys: std::sync::Mutex<Option<E2eKeys>>,
+    state: tokio::sync::watch::Sender<KxState>,
+}
+
+static E2E_RNG: std::sync::OnceLock<ring::rand::SystemRandom> = std::sync::OnceLock::new();
+
+impl SessionCrypto {
+    fn new(role: KxRole, secret: [u8; 32]) -> Result<Arc<Self>> {
+        let rng = E2E_RNG.get_or_init(ring::rand::SystemRandom::new);
+        let privk = agreement::EphemeralPrivateKey::generate(&agreement::X25519, rng)
+            .map_err(|_| anyhow!("x25519 keygen failed"))?;
+        let our_pub: [u8; 32] = privk
+            .compute_public_key()
+            .map_err(|_| anyhow!("x25519 public key failed"))?
+            .as_ref()
+            .try_into()
+            .map_err(|_| anyhow!("unexpected x25519 pubkey length"))?;
+        let (state, _) = tokio::sync::watch::channel(KxState::Pending);
+        Ok(Arc::new(Self {
+            role,
+            our_pub,
+            secret,
+            privk: std::sync::Mutex::new(Some(privk)),
+            keys: std::sync::Mutex::new(None),
+            state,
+        }))
+    }
+
+    fn kx_frame(&self, stream: u32) -> Frame {
+        Frame::kx(stream, &self.our_pub)
+    }
+    fn state_rx(&self) -> tokio::sync::watch::Receiver<KxState> {
+        self.state.subscribe()
+    }
+    fn dead(&self) {
+        self.state.send(KxState::Dead).ok();
+    }
+
+    /// Complete the handshake with the peer's public key and derive the two
+    /// per-direction AEAD keys. Consumes our ephemeral private key (single
+    /// use; a second Kx on the same session is a protocol error).
+    fn establish(&self, peer_pub: &[u8; 32]) -> Result<()> {
+        let privk = self.privk.lock().unwrap().take().ok_or_else(|| anyhow!("kx already completed"))?;
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_pub);
+        let mut shared = [0u8; 32];
+        agreement::agree_ephemeral(privk, &peer, |sec| {
+            shared.copy_from_slice(sec);
+        })
+        .map_err(|_| anyhow!("x25519 agreement failed"))?;
+        let (init_pub, resp_pub) = match self.role {
+            KxRole::Initiator => (self.our_pub, *peer_pub),
+            KxRole::Responder => (*peer_pub, self.our_pub),
+        };
+        // salt binds the derivation to the protocol version and the exact
+        // public-key pair; pre-hashed to exactly the HKDF hash length.
+        let mut sh = sha2::Sha256::new();
+        sh.update(b"ptun-e2e-v1");
+        sh.update(init_pub);
+        sh.update(resp_pub);
+        let salt = sh.finalize().to_vec();
+        // ikm = PSK || ECDH shared secret. An attacker on the relay can
+        // relay swapped keys but without the PSK derives diverging keys.
+        let ikm: Vec<u8> = [self.secret.as_slice(), shared.as_slice()].concat();
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(&ikm);
+        let mut k_i2r = [0u8; 32];
+        let mut k_r2i = [0u8; 32];
+        let mut n_init = [0u8; 32];
+        let mut n_resp = [0u8; 32];
+        prk.expand(&[b"k-i2r" as &[u8]], hkdf::HKDF_SHA256)
+            .map_err(|_| anyhow!("hkdf k-i2r failed"))?
+            .fill(&mut k_i2r)
+            .map_err(|_| anyhow!("hkdf k-i2r len"))?;
+        prk.expand(&[b"k-r2i" as &[u8]], hkdf::HKDF_SHA256)
+            .map_err(|_| anyhow!("hkdf k-r2i failed"))?
+            .fill(&mut k_r2i)
+            .map_err(|_| anyhow!("hkdf k-r2i len"))?;
+        prk.expand(&[b"n-init" as &[u8]], hkdf::HKDF_SHA256)
+            .map_err(|_| anyhow!("hkdf n-init failed"))?
+            .fill(&mut n_init)
+            .map_err(|_| anyhow!("hkdf n-init len"))?;
+        prk.expand(&[b"n-resp" as &[u8]], hkdf::HKDF_SHA256)
+            .map_err(|_| anyhow!("hkdf n-resp failed"))?
+            .fill(&mut n_resp)
+            .map_err(|_| anyhow!("hkdf n-resp len"))?;
+        let (seal_k, open_k, seal_n, open_n) = match self.role {
+            KxRole::Initiator => (k_i2r, k_r2i, n_init, n_resp),
+            KxRole::Responder => (k_r2i, k_i2r, n_resp, n_init),
+        };
+        *self.keys.lock().unwrap() = Some(E2eKeys {
+            seal: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &seal_k).map_err(|_| anyhow!("seal key rejected"))?,
+            ),
+            open: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &open_k).map_err(|_| anyhow!("open key rejected"))?,
+            ),
+            seal_n: take4(&seal_n),
+            open_n: take4(&open_n),
+            seal_ctr: 0,
+            open_ctr: 0,
+        });
+        self.state.send(KxState::Ready).ok();
+        Ok(())
+    }
+
+    /// seal plaintext -> wire payload (tag || ct)
+    fn seal(&self, pt: &[u8]) -> Result<Vec<u8>> {
+        let mut guard = self.keys.lock().unwrap();
+        let k = guard.as_mut().ok_or_else(|| anyhow!("e2e not established"))?;
+        let mut buf = vec![0u8; E2E_TAG + pt.len()];
+        buf[E2E_TAG..].copy_from_slice(pt);
+        let n = aead::Nonce::assume_unique_for_key(e2e_nonce(k.seal_n, k.seal_ctr));
+        k.seal_ctr += 1;
+        // AAD length is the WIRE length (tag + ct): the exact bytes the
+        // receiver will see, so seal and open derive the same AAD.
+        let tag = k
+            .seal
+            .seal_in_place_separate_tag(n, aead::Aad::from(e2e_aad(3, buf.len())), &mut buf[E2E_TAG..])
+            .map_err(|_| anyhow!("e2e seal failed"))?;
+        buf[..E2E_TAG].copy_from_slice(tag.as_ref());
+        Ok(buf)
+    }
+
+    /// wire payload (tag || ct) -> plaintext
+    fn open(&self, wire: &[u8]) -> Result<Vec<u8>> {
+        let mut guard = self.keys.lock().unwrap();
+        let k = guard.as_mut().ok_or_else(|| anyhow!("e2e not established"))?;
+        if wire.len() < E2E_TAG {
+            return Err(anyhow!("e2e frame shorter than tag"));
+        }
+        let mut b = wire.to_vec();
+        b.rotate_left(E2E_TAG); // tag||ct -> ct||tag, the layout ring wants
+        let n = aead::Nonce::assume_unique_for_key(e2e_nonce(k.open_n, k.open_ctr));
+        k.open_ctr += 1;
+        let pt = k
+            .open
+            .open_in_place(n, aead::Aad::from(e2e_aad(3, wire.len())), &mut b)
+            .map_err(|_| anyhow!("e2e open failed (wrong key or tampered frame)"))?
+            .to_vec();
+        Ok(pt)
+    }
+}
+
+/// Marks every unfinished handshake Dead when a tunnel exits, so pumps
+/// parked on a Kx that will never come stop promptly.
+struct SessionsGuard(Arc<std::sync::Mutex<HashMap<u32, Arc<SessionCrypto>>>>);
+impl Drop for SessionsGuard {
+    fn drop(&mut self) {
+        for (_, c) in self.0.lock().unwrap().drain() {
+            c.dead();
+        }
+    }
+}
+
+/// Peer Kx arrived: complete the handshake. The responder must answer with
+/// its own public key so the initiator can derive the same key set.
+async fn handle_kx(t: &Tunnel, f: Frame) {
+    let stream = f.stream;
+    let peer: [u8; 32] = match f.payload.as_slice().try_into() {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::warn!(stream, len = f.payload.len(), "Kx payload is not 32 bytes, closing leg");
+            t.kill_stream(stream);
+            let _ = t.tx.send(Frame::close(stream)).await;
+            return;
+        }
+    };
+    let c = match t.sessions.lock().unwrap().get(&stream).cloned() {
+        Some(c) => c,
+        None => {
+            tracing::warn!(stream, "Kx for unknown stream, closing leg");
+            let _ = t.tx.send(Frame::close(stream)).await;
+            return;
+        }
+    };
+    let reply = c.role == KxRole::Responder;
+    if let Err(e) = c.establish(&peer) {
+        tracing::warn!(stream, "e2e handshake failed: {e}, closing leg");
+        t.kill_stream(stream);
+        let _ = t.tx.send(Frame::close(stream)).await;
+        return;
+    }
+    tracing::debug!(stream, role = ?c.role, "e2e session established");
+    if reply {
+        let _ = t.tx.send(Frame::kx(stream, &c.our_pub)).await;
+    }
+}
+
 /* ------------------------------ session ------------------------------ */
 
 type Router = Arc<std::sync::Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
@@ -258,11 +529,25 @@ struct Tunnel {
     router: Router,
     next_sid: Arc<AtomicU32>,
     active: Arc<AtomicUsize>,
+    /// per-stream E2E crypto, same lifetime as the router entry: created at
+    /// leg open, removed together with it on Close / teardown.
+    sessions: Arc<std::sync::Mutex<HashMap<u32, Arc<SessionCrypto>>>>,
 }
 
 impl Tunnel {
     fn alloc_sid(&self) -> u32 {
         self.next_sid.fetch_add(2, Ordering::Relaxed) // odd ids: 1,3,5...
+    }
+
+    /// Tear one stream down everywhere: router entry, active count, E2E
+    /// session (pumps parked on the key exchange see Dead and stop).
+    fn kill_stream(&self, stream: u32) {
+        if self.router.lock().unwrap().remove(&stream).is_some() {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(c) = self.sessions.lock().unwrap().remove(&stream) {
+            c.dead();
+        }
     }
 
     /// Put one local socket on the tunnel as `sid` (relay -> local direction)
@@ -291,17 +576,47 @@ impl Tunnel {
     /// then sees headers + a short body + EOF.
     fn pump(&self, sid: u32, mut rh: OwnedReadHalf, info: OpenInfo) {
         let tx = self.tx.clone();
+        let crypto = self.sessions.lock().unwrap().get(&sid).cloned();
         tokio::spawn(async move {
             if tx.send(Frame::open(sid, &info)).await.is_err() {
                 return;
+            }
+            if let Some(c) = &crypto {
+                if c.role == KxRole::Initiator && tx.send(c.kx_frame(sid)).await.is_err() {
+                    return;
+                }
+                // Await the peer's Kx with NO fixed timeout: a cold ondemand
+                // wake may take minutes before the responder polls, attaches
+                // and answers. Teardown (Close frame / tunnel exit) flips the
+                // session to Dead, so an aborted leg stops immediately.
+                let mut srx = c.state_rx();
+                let st = match srx.wait_for(|s| *s != KxState::Pending).await {
+                    Ok(g) => *g,
+                    Err(_) => KxState::Dead,
+                };
+                if st == KxState::Dead {
+                    tracing::debug!(sid, "e2e leg aborted before key exchange finished");
+                    return; // the teardown path already closed both ends
+                }
             }
             let mut buf = vec![0u8; 8 * 1024];
             loop {
                 match rh.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let payload = match &crypto {
+                            Some(c) => match c.seal(&buf[..n]) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    tracing::warn!(sid, "e2e seal failed: {e}, closing leg");
+                                    let _ = tx.send(Frame::close(sid)).await;
+                                    return;
+                                }
+                            },
+                            None => buf[..n].to_vec(),
+                        };
                         tracing::debug!(sid, n, "sock->relay");
-                        if tx.send(Frame::data(sid, buf[..n].to_vec())).await.is_err() {
+                        if tx.send(Frame::data(sid, payload)).await.is_err() {
                             return;
                         }
                     }
@@ -316,6 +631,15 @@ impl Tunnel {
     fn open_out(&self, mapping_id: &str, sock: TcpStream) {
         let sid = self.alloc_sid();
         let rh = self.attach(sid, sock);
+        // register E2E crypto before pump queues the Open (see open_in note)
+        if let Some(sec) = self.cfg.e2e_key {
+            match SessionCrypto::new(KxRole::Initiator, sec) {
+                Ok(c) => {
+                    self.sessions.lock().unwrap().insert(sid, c);
+                }
+                Err(e) => tracing::warn!(sid, "e2e init failed: {e}, leg will fail closed"),
+            }
+        }
         let info = OpenInfo { mapping: mapping_id.to_string(), sid: None, from: self.cfg.device.clone() };
         self.pump(sid, rh, info);
     }
@@ -344,6 +668,18 @@ impl Tunnel {
             let info = OpenInfo { mapping, sid: Some(sid64), from: t.cfg.device.clone() };
             // attach registers the router entry first; pump then queues Open -> Data -> Close
             let rh = t.attach(sid, sock);
+            // register E2E crypto BEFORE the Open goes out: the initiator's
+            // Kx is drained to us the instant the relay pairs the session,
+            // and an unregistered stream would be dropped as unknown,
+            // stalling the handshake until the leg dies.
+            if let Some(sec) = t.cfg.e2e_key {
+                match SessionCrypto::new(KxRole::Responder, sec) {
+                    Ok(c) => {
+                        t.sessions.lock().unwrap().insert(sid, c);
+                    }
+                    Err(e) => tracing::warn!(sid, "e2e init failed: {e}, leg will fail closed"),
+                }
+            }
             t.pump(sid, rh, info);
             let _ = t.tx.try_send(Frame::ctrl(&ControlMsg::Ping)); // refresh relay activity clock
         });
@@ -384,7 +720,11 @@ async fn tunnel_run(
         router: Arc::new(std::sync::Mutex::new(HashMap::new())),
         next_sid: Arc::new(AtomicU32::new(1)),
         active: Arc::new(AtomicUsize::new(0)),
+        sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
+    // any tunnel exit marks unfinished E2E handshakes Dead so waiting pumps
+    // stop promptly (no fixed Kx timeout: cold wakes can take minutes)
+    let _e2e_guard = SessionsGuard(t.sessions.clone());
 
     // forward locally queued clients as legs while this tunnel lives; the
     // task stops once this tunnel's frame channel closes. Sockets accepted
@@ -464,12 +804,38 @@ async fn tunnel_run(
                         other => tracing::debug!("unexpected ctrl: {other:?}"),
                     },
                     FrameType::Data => {
+                        // E2E: with e2e_secret set every byte we accept for a
+                        // session must open as tag||ct. An AEAD failure means
+                        // the two ends derived different keys (different
+                        // secret, or an injected frame): tear the leg down,
+                        // fail closed, never deliver plaintext.
+                        let payload = match &t.cfg.e2e_key {
+                            None => f.payload,
+                            Some(_) => {
+                                let sess = t.sessions.lock().unwrap().get(&f.stream).cloned();
+                                match sess {
+                                    Some(c) => match c.open(&f.payload) {
+                                        Ok(p) => p,
+                                        Err(e) => {
+                                            tracing::warn!(stream = f.stream, "e2e open failed: {e}, closing leg");
+                                            t.kill_stream(f.stream);
+                                            let _ = tx.send(Frame::close(f.stream)).await;
+                                            continue;
+                                        }
+                                    },
+                                    None => {
+                                        tracing::warn!(stream = f.stream, "e2e data for unknown stream, closing leg");
+                                        let _ = tx.send(Frame::close(f.stream)).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
                         let stx = t.router.lock().unwrap().get(&f.stream).cloned();
                         match stx {
                             Some(stx) => {
-                                if stx.send(f.payload).await.is_err() {
-                                    t.router.lock().unwrap().remove(&f.stream);
-                                    t.active.fetch_sub(1, Ordering::Relaxed);
+                                if stx.send(payload).await.is_err() {
+                                    t.kill_stream(f.stream);
                                 }
                             }
                             None => {
@@ -479,15 +845,16 @@ async fn tunnel_run(
                         }
                     }
                     FrameType::Close => {
-                        let mut router = t.router.lock().unwrap();
-                        if router.remove(&f.stream).is_some() {
-                            t.active.fetch_sub(1, Ordering::Relaxed);
-                        }
+                        t.kill_stream(f.stream);
                     }
                     FrameType::Open => tracing::warn!("unexpected Open frame from relay"),
-                    // E2E key exchange: only meaningful once e2e_secret is set on
-                    // both ends; without E2E support here the frame is inert.
-                    FrameType::Kx => tracing::warn!(stream = f.stream, "Kx frame but e2e not enabled, ignoring"),
+                    FrameType::Kx => {
+                        if t.cfg.e2e_key.is_some() {
+                            handle_kx(&t, f).await;
+                        } else {
+                            tracing::warn!(stream = f.stream, "Kx frame but e2e not enabled, ignoring");
+                        }
+                    }
                 }
             }
         }
@@ -548,7 +915,17 @@ async fn main() -> Result<()> {
     rustls::crypto::ring::default_provider().install_default().ok();
 
     let cli = Cli::parse();
-    let cfg: Arc<Config> = Arc::new(toml::from_str(&std::fs::read_to_string(&cli.config)?)?);
+    let mut cfg: Config = toml::from_str(&std::fs::read_to_string(&cli.config)?)?;
+    // E2E: the shared secret is normalised with SHA-256 into the 32-byte
+    // key material that every session's HKDF derivation mixes in.
+    if let Some(sec) = &cfg.e2e_secret {
+        let d = <sha2::Sha256 as sha2::Digest>::digest(sec.as_bytes());
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&d);
+        cfg.e2e_key = Some(k);
+        tracing::info!("e2e enabled (secret -> sha256 session key)");
+    }
+    let cfg: Arc<Config> = Arc::new(cfg);
 
     // bind local listeners once; sockets queue (<=16) while tunnel is down
     let mut slots = Vec::new();

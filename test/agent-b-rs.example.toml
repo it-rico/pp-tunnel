@@ -9,6 +9,9 @@ idle_exit_s = 10         # 无流量后退出回轮询
 heartbeat_s = 30
 tls = true
 tls_ca_cert = 'test/relayd-rs.crt'   # 锁定 relay 证书，见 agent-a-rs.example.toml 说明
+# （可选）端到端加密：与 agent-a-rs.example.toml 同款，口令必须与 A 端完全一致，
+# 且两端同时启用/停用。
+# e2e_secret = "换成你的共享口令"
 
 # 只当被叫方时不需要 [[mapping]]：relay 的 open_initiator() 只查发起方的 mapping，
 # 被叫方只要 ACL 放行即可（被唤醒后直接连 peer_target）。

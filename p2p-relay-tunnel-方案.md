@@ -168,6 +168,56 @@ device { id, mode: always|ondemand, poll_interval_s,
 此时必须重新 `scp` 新证书到各 agent 的 `test/relayd-rs.crt` 并更新 `tls_ca_cert`，
 否则所有已锁定的 agent 都连不上（这正是锁定的预期行为）。
 
+### 5.7 端到端加密：把 VPS 当不可信第三方（已实现）
+
+**定位**：TLS 只保护到 relay 这一段，且 TLS 在 relay 终结——不加额外一层，VPS
+运营方仍能读隧道内容。E2E 之后 relay 只负责唤醒、路由、改写 stream id，
+**解不开**数据载荷；只有两端能解密。
+
+**Kx 帧**：新增帧类型 `5 (Kx)`，payload = 32 字节 X25519 公钥。relayd 与 Data
+同分支路由（缓冲/drain 类型无关，只改写 stream id），不理解内容。
+
+**握手（会话级）**：
+- 发起方（有 `[[mapping]]` 的一侧）：`Open → Kx(自己的临时公钥)`，随后 pump
+  等待会话密钥建立。等待**不设固定超时**——ondemand 静默期的冷唤醒可达
+  `poll_interval_s`（300s）；Close/teardown 会立刻终止等待（watch 状态机
+  Pending→Ready/Dead）。
+- 应答方（被叫）：收到 `OpenIn` 时先注册会话、生成临时密钥对；收到发起方
+  `Kx` 后派生密钥并回 `Kx(自己的临时公钥)`。
+- 双方各自独立派生，无密钥确认报文：
+  ```
+  ikm  = sha256(e2e_secret) || X25519(eph_a, eph_b)
+  salt = sha256("ptun-e2e-v1" || initiator_pub || responder_pub)
+  HKDF-SHA256 -> k-i2r, k-r2i     （ChaCha20-Poly1305 密钥，每方向一把）
+                -> n-init, n-resp （4B nonce 前缀；nonce = 前缀||BE64 计数器）
+  ```
+- **PSK 混入密钥材料** → 不可信 relay 换公钥也无法中间人：ECDH 仍匹配，但
+  双方派生出的密钥发散 → 第一个数据帧 AEAD 校验失败 → 断腿（fail-closed）。
+- AAD = `[帧类型=3][BE32 线上载荷长度(tag||ct)]`。**刻意不含 stream id**
+  （relay 会改写它）；seal 与 open 两侧都用线上长度（tag+ct，不是明文长）。
+- 密钥绑定**会话**而非连接：relay 缓冲/drain、重唤醒不影响已建立会话；
+  临时密钥对每会话现生成（前向保密）。
+
+**配置**：两端 `e2e_secret = "共享口令"`（同一字符串，内部 SHA-256 归一成
+32B 密钥）。VPS 侧零配置。
+
+**上线顺序（硬约束）**：先升级 VPS relayd（旧 relay 把未知帧类型 5 判致命错误
+断连）→ 更新两端 agent → 最后**同时**给两端加 `e2e_secret`。
+
+**本地实测**（本地 relay + 字节级 tap 截 agent→relay 线上流量）：
+
+| 场景 | 结果 |
+|---|---|
+| 两端同 `e2e_secret` | echo 回环正常；tap 明文标记 **0 命中**（对照组不开 e2e：4 命中）→ 线上为密文 |
+| 两端 secret 不一致 | 应答方 `WARN e2e open failed ... closing leg`，客户端立刻 EOF，无明文 |
+| 单边启用 | 被叫丢 Kx（`WARN Kx frame but e2e not enabled`）；发起方挂到客户端超时，无明文（fail-closed 但慢，见已知边界） |
+
+**已知边界（v1）**：
+- 元数据不隐藏：配对关系、端口、字节数、时序对 relay 可见；
+- 全局共享 PSK（非每设备密钥，v2 再考虑）；X25519 单曲线、不抗量子；
+- 单边启用 = 会话挂到隧道重连（established 等待按设计不设超时，避免误杀
+  冷唤醒）。启用/停用都必须两端同时。
+
 ## 6. 可靠性设计（中继 = 单点，重点加固）
 
 | 故障 | 对策 |
